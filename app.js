@@ -39,11 +39,13 @@ const STORAGE_PREFIX = 'thai_wkd_p4_';
 let currentLessonIndex = 0;
 let currentEditingLessonIndex = -1;
 let currentClozeMode = 'normal'; // 'normal' | 'hide-focus'
+let currentTapMode = 'sentence'; // 'sentence' | 'word'
 let showAllChinese = true; // Default show Chinese with read-aloud for Thai learners!
 let voicesList = [];
 let playToken = 0;
 let activeAudio = null;
 let ttsEngine = localStorage.getItem(STORAGE_PREFIX + 'tts_engine') || 'auto'; // 'auto' | 'cloud' | 'local'
+const liveZhCache = {};
 let quizStreak = 0;
 let quizMode = 'listen'; // 'listen' | 'meaning'
 
@@ -760,8 +762,12 @@ function renderLessonView(lessonIndex) {
         <!-- Cloze & Sync Bar -->
         <div class="focus-control-bar">
             <div class="focus-control-group">
-                <span style="font-size:0.86rem; font-weight:700; color:#37474F;">Practice Mode:</span>
-                <div class="cloze-switcher" id="main-cloze-switcher">
+                <span style="font-size:0.86rem; font-weight:700; color:#37474F;">When tapping story:</span>
+                <div class="cloze-switcher tap-mode-switcher" id="tap-mode-switcher">
+                    <button class="cloze-btn ${currentTapMode === 'sentence' ? 'active' : ''}" data-tap="sentence" title="Tap anywhere on a sentence to read the whole sentence">🗣️ Tap Sentence</button>
+                    <button class="cloze-btn ${currentTapMode === 'word' ? 'active' : ''}" data-tap="word" title="Tap any word to hear it and view meaning">🔍 Tap Word</button>
+                </div>
+                <div class="cloze-switcher" id="main-cloze-switcher" style="margin-left:4px;">
                     <button class="cloze-btn ${currentClozeMode === 'normal' ? 'active' : ''}" data-mode="normal">📖 Full Text</button>
                     <button class="cloze-btn ${currentClozeMode === 'hide-focus' ? 'active' : ''}" data-mode="hide-focus">🙈 Fill-in-Blanks</button>
                 </div>
@@ -813,7 +819,7 @@ function renderLessonView(lessonIndex) {
                     <span class="page-pill">${lesson.genreZh}</span>
                 </div>
             </div>
-            <div class="article-th-body" id="article-body"></div>
+            <div class="article-th-body ${currentTapMode === 'word' ? 'word-lookup-active' : ''}" id="article-body"></div>
         </div>
 
         <!-- Official Key Words Cards -->
@@ -907,6 +913,9 @@ function renderLessonView(lessonIndex) {
         localStorage.setItem(STORAGE_PREFIX + 'tts_engine', ttsEngine);
     };
 
+    document.querySelectorAll('#tap-mode-switcher .cloze-btn').forEach(btn => {
+        btn.onclick = () => { currentTapMode = btn.dataset.tap; renderLessonView(lessonIndex); };
+    });
     document.querySelectorAll('#main-cloze-switcher .cloze-btn').forEach(btn => {
         btn.onclick = () => { currentClozeMode = btn.dataset.mode; renderLessonView(lessonIndex); };
     });
@@ -929,16 +938,44 @@ function escapeHtml(str) {
     return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+const thaiWordSegmenter = (typeof Intl !== 'undefined' && Intl.Segmenter)
+    ? new Intl.Segmenter('th', { granularity: 'word' })
+    : null;
+
+function segmentThaiSlice(slice) {
+    if (!slice) return '';
+    const tip = currentTapMode === 'word' ? 'Tap to hear word & view meaning' : 'Tap to read from this sentence';
+    if (thaiWordSegmenter) {
+        let out = '';
+        for (const seg of thaiWordSegmenter.segment(slice)) {
+            if (seg.isWordLike && /[\u0E00-\u0E7F]/.test(seg.segment)) {
+                out += `<span class="th-word-token" data-word="${escapeHtml(seg.segment)}" title="${tip}">${escapeHtml(seg.segment)}</span>`;
+            } else {
+                out += escapeHtml(seg.segment);
+            }
+        }
+        return out;
+    }
+    return slice.split(/([\u0E00-\u0E7F]+)/g).map(part => {
+        if (!part) return '';
+        if (/^[\u0E00-\u0E7F]+$/.test(part)) {
+            return `<span class="th-word-token" data-word="${escapeHtml(part)}" title="${tip}">${escapeHtml(part)}</span>`;
+        }
+        return escapeHtml(part);
+    }).join('');
+}
+
 function formatThaiSentenceHtml(text, opts) {
     const { focusWords = [], todayWords = [], keywords = [], clozeMode = 'normal' } = opts;
     const allTargets = Array.from(new Set([...focusWords, ...keywords])).sort((a, b) => b.length - a.length);
     const clozeTargets = focusWords.length > 0 ? focusWords : keywords;
-    if (allTargets.length === 0) return escapeHtml(text);
+    if (allTargets.length === 0) return segmentThaiSlice(text);
 
-    // Replace longest matching Thai terms cleanly
+    // Replace longest matching Thai terms cleanly, then segment remaining text
     const escapedTargets = allTargets.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     const regex = new RegExp(`(${escapedTargets.join('|')})`, 'g');
     const parts = text.split(regex);
+    const tip = currentTapMode === 'word' ? 'Tap to hear word & view meaning' : 'Tap to read from this sentence';
 
     return parts.map(part => {
         if (!part) return '';
@@ -946,12 +983,12 @@ function formatThaiSentenceHtml(text, opts) {
             return `<span class="masked-word-box" data-word="${escapeHtml(part)}" title="Tap to fill blank">[ ? ]</span>`;
         }
         if (allTargets.includes(part)) {
-            const cls = ['th-kw-span'];
+            const cls = ['th-kw-span', 'th-word-token'];
             if (todayWords.includes(part)) cls.push('is-today-focus-word');
             else if (focusWords.includes(part)) cls.push('is-prev-focus-word');
-            return `<span class="${cls.join(' ')}" data-word="${escapeHtml(part)}">${escapeHtml(part)}</span>`;
+            return `<span class="${cls.join(' ')}" data-word="${escapeHtml(part)}" title="${tip}">${escapeHtml(part)}</span>`;
         }
-        return escapeHtml(part);
+        return segmentThaiSlice(part);
     }).join('');
 }
 
@@ -1028,6 +1065,15 @@ function renderArticleBody(container, paragraphs, opts = {}) {
                 };
             });
 
+            sentDiv.querySelectorAll('.th-word-token').forEach(wSpan => {
+                wSpan.onclick = (e) => {
+                    if (currentTapMode === 'word') {
+                        e.stopPropagation();
+                        openWordModal(wSpan.dataset.word, lessonIndex);
+                    }
+                };
+            });
+
             sentDiv.onclick = () => playFromSentence(idx);
 
             pElem.appendChild(sentDiv);
@@ -1041,14 +1087,16 @@ function renderArticleBody(container, paragraphs, opts = {}) {
 // ================= Word Modal =================
 function openWordModal(word, lessonIndex = currentLessonIndex) {
     const lesson = lessonData[lessonIndex];
-    const kw = (lesson?.keywords || []).find(k => k.word === word)
-        || lessonData.flatMap(u => u.keywords).find(k => k.word === word)
-        || { word, reading: word, zh: '泰语词汇', thDef: '', example: '' };
+    const foundKw = (lesson?.keywords || []).find(k => k.word === word)
+        || lessonData.flatMap(u => u.keywords).find(k => k.word === word);
+    const kw = foundKw || { word, reading: word, zh: liveZhCache[word] || 'Loading Chinese meaning...', thDef: '', example: '' };
 
+    wordModal.dataset.word = word;
     wordModal.classList.remove('hidden');
     document.getElementById('modal-word-text').textContent = kw.word;
     document.getElementById('modal-word-reading').textContent = kw.reading || kw.word;
-    document.getElementById('modal-word-zh').textContent = kw.zh || '';
+    const modalZhEl = document.getElementById('modal-word-zh');
+    modalZhEl.textContent = kw.zh || '';
     document.getElementById('modal-word-th-def').textContent = kw.thDef ? `ความหมาย: ${kw.thDef}` : '';
     document.getElementById('modal-word-kw-badge').classList.toggle('hidden', !kw.thDef);
 
@@ -1065,9 +1113,32 @@ function openWordModal(word, lessonIndex = currentLessonIndex) {
     document.getElementById('btn-word-audio').onclick = () => speakThai(kw.word, 0.85);
     document.getElementById('btn-word-slow').onclick = () => speakThai(kw.word, 0.65);
 
-    const speakZh = () => { if (kw.zh) speakChinese(kw.zh.replace(/；/g, '，'), 0.88); };
+    const speakZh = () => {
+        const currentZh = modalZhEl.textContent.trim();
+        if (currentZh && currentZh !== 'Loading Chinese meaning...' && currentZh !== 'Thai word (tap 🔊 to hear)') {
+            speakChinese(currentZh.replace(/；/g, '，'), 0.88);
+        }
+    };
     document.getElementById('btn-word-zh-audio').onclick = (e) => { e.stopPropagation(); speakZh(); };
     document.getElementById('modal-word-meaning-box').onclick = speakZh;
+
+    if (!foundKw && !liveZhCache[word]) {
+        fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=th&tl=zh-CN&dt=t&q=${encodeURIComponent(word)}`)
+            .then(r => r.json())
+            .then(data => {
+                const translated = Array.isArray(data?.[0]) ? data[0].map(p => p?.[0] || '').join('').trim() : '';
+                const finalZh = translated || 'Thai word (tap 🔊 to hear)';
+                if (translated) liveZhCache[word] = finalZh;
+                if (wordModal.dataset.word === word && !wordModal.classList.contains('hidden')) {
+                    modalZhEl.textContent = finalZh;
+                }
+            })
+            .catch(() => {
+                if (wordModal.dataset.word === word && !wordModal.classList.contains('hidden')) {
+                    modalZhEl.textContent = 'Thai word (tap 🔊 to hear)';
+                }
+            });
+    }
 
     const btnFocus = document.getElementById('btn-word-focus');
     const refreshBtn = () => {

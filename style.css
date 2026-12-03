@@ -878,6 +878,23 @@ main {
     background: rgba(221, 107, 32, 0.08);
 }
 
+.article-th-body.word-lookup-active .article-sentence:hover {
+    background: rgba(221, 107, 32, 0.03);
+}
+
+.article-th-body.word-lookup-active .th-word-token {
+    border-radius: 6px;
+    padding: 0 2px;
+    border-bottom: 1.5px dashed rgba(43, 108, 176, 0.45);
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+
+.article-th-body.word-lookup-active .th-word-token:hover {
+    background: rgba(43, 108, 176, 0.16);
+    color: #1A365D;
+}
+
 .article-sentence.active-sentence {
     background: linear-gradient(135deg, #FFF9DB 0%, #FFEFA8 100%);
     box-shadow: 0 0 0 3px #FFD43B;
