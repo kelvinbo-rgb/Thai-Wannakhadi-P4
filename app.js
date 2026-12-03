@@ -33,6 +33,8 @@ const clozeQuizOptions = document.getElementById('cloze-quiz-options');
 const btnClozeListen = document.getElementById('btn-cloze-listen');
 const btnClozeReveal = document.getElementById('btn-cloze-reveal');
 
+const STORAGE_PREFIX = 'thai_wkd_p4_';
+
 // State
 let currentLessonIndex = 0;
 let currentEditingLessonIndex = -1;
@@ -40,6 +42,8 @@ let currentClozeMode = 'normal'; // 'normal' | 'hide-focus'
 let showAllChinese = true; // Default show Chinese with read-aloud for Thai learners!
 let voicesList = [];
 let playToken = 0;
+let activeAudio = null;
+let ttsEngine = localStorage.getItem(STORAGE_PREFIX + 'tts_engine') || 'auto'; // 'auto' | 'cloud' | 'local'
 let quizStreak = 0;
 let quizMode = 'listen'; // 'listen' | 'meaning'
 
@@ -94,22 +98,93 @@ function getBestChineseVoice() {
     return null;
 }
 
-function speakThai(text, rate = 0.8, onEnd = null, tokenOverride = null) {
-    if (!('speechSynthesis' in window)) {
-        if (onEnd) onEnd();
+function stopActiveAudio() {
+    if (activeAudio) {
+        try {
+            activeAudio.onended = null;
+            activeAudio.onerror = null;
+            activeAudio.pause();
+            activeAudio.src = '';
+        } catch (e) {}
+        activeAudio = null;
+    }
+}
+
+function splitTextForCloudTts(text, maxLen = 160) {
+    const clean = (text || '').trim();
+    if (!clean) return [];
+    if (clean.length <= maxLen) return [clean];
+    const chunks = [];
+    let rest = clean;
+    while (rest.length > maxLen) {
+        let cut = rest.lastIndexOf(' ', maxLen);
+        if (cut < Math.floor(maxLen * 0.4)) {
+            const punc = Math.max(rest.lastIndexOf('ๆ', maxLen), rest.lastIndexOf('ฯ', maxLen));
+            cut = punc > 20 ? punc + 1 : maxLen;
+        }
+        chunks.push(rest.slice(0, cut).trim());
+        rest = rest.slice(cut).trim();
+    }
+    if (rest) chunks.push(rest);
+    return chunks.filter(Boolean);
+}
+
+function speakViaCloudTts(text, langCode, rate, onEnd, myToken) {
+    stopActiveAudio();
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    const chunks = splitTextForCloudTts(text, 160);
+    if (chunks.length === 0) {
+        if (onEnd && myToken === playToken) onEnd();
         return;
     }
+    let idx = 0;
+    const playNext = () => {
+        if (myToken !== playToken) return;
+        if (idx >= chunks.length) {
+            activeAudio = null;
+            if (onEnd) onEnd();
+            return;
+        }
+        const chunk = chunks[idx++];
+        const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(langCode)}&q=${encodeURIComponent(chunk)}`;
+        const audio = new Audio(url);
+        audio.playbackRate = Math.max(0.5, Math.min(2.0, rate || 0.8));
+        activeAudio = audio;
+        let finished = false;
+        const next = () => {
+            if (finished) return;
+            finished = true;
+            if (myToken !== playToken) return;
+            playNext();
+        };
+        audio.onended = next;
+        audio.onerror = next;
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') p.catch(next);
+    };
+    playNext();
+}
+
+function speakThai(text, rate = 0.8, onEnd = null, tokenOverride = null) {
     const myToken = tokenOverride !== null ? tokenOverride : ++playToken;
-    window.speechSynthesis.cancel();
+    stopActiveAudio();
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
     if (!text || !text.trim()) {
         if (onEnd) onEnd();
         return;
     }
+
+    const thaiVoice = getBestThaiVoice();
+    const shouldUseCloud = (ttsEngine === 'cloud') || (ttsEngine === 'auto' && !thaiVoice) || !('speechSynthesis' in window);
+    if (shouldUseCloud) {
+        speakViaCloudTts(text, 'th', rate, onEnd, myToken);
+        return;
+    }
+
     const utter = new SpeechSynthesisUtterance(text);
     utter.lang = 'th-TH';
     utter.rate = rate;
-    const v = getBestThaiVoice();
-    if (v) utter.voice = v;
+    if (thaiVoice) utter.voice = thaiVoice;
 
     let done = false;
     const finish = () => {
@@ -119,19 +194,29 @@ function speakThai(text, rate = 0.8, onEnd = null, tokenOverride = null) {
         if (onEnd) onEnd();
     };
     utter.onend = finish;
-    utter.onerror = finish;
+    utter.onerror = () => {
+        if (done) return;
+        done = true;
+        if (myToken !== playToken) return;
+        if (ttsEngine === 'auto') {
+            speakViaCloudTts(text, 'th', rate, onEnd, myToken);
+        } else if (onEnd) {
+            onEnd();
+        }
+    };
     window.speechSynthesis.speak(utter);
 }
 
 function speakChinese(text, rate = 0.88, onEnd = null, tokenOverride = null) {
-    if (!('speechSynthesis' in window)) {
+    const myToken = tokenOverride !== null ? tokenOverride : ++playToken;
+    stopActiveAudio();
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    if (!text || !text.trim()) {
         if (onEnd) onEnd();
         return;
     }
-    const myToken = tokenOverride !== null ? tokenOverride : ++playToken;
-    window.speechSynthesis.cancel();
-    if (!text || !text.trim()) {
-        if (onEnd) onEnd();
+    if (!('speechSynthesis' in window)) {
+        speakViaCloudTts(text, 'zh-CN', rate, onEnd, myToken);
         return;
     }
     const utter = new SpeechSynthesisUtterance(text);
@@ -177,7 +262,7 @@ if (navFullscreen) {
     };
     const updateFs = () => {
         const isFull = !!(document.fullscreenElement || document.webkitFullscreenElement);
-        navFullscreen.innerHTML = isFull ? '🗗 退出全屏' : '⛶ 全屏';
+        navFullscreen.innerHTML = isFull ? '🗗 Exit Fullscreen' : '⛶ Fullscreen';
         navFullscreen.classList.toggle('in-fullscreen', isFull);
     };
     document.addEventListener('fullscreenchange', updateFs);
@@ -196,8 +281,6 @@ window.addEventListener('keydown', (e) => {
 });
 
 // ================= Storage Helpers =================
-const STORAGE_PREFIX = 'thai_wkd_p4_';
-
 function getCustomLessonText(idx) { return localStorage.getItem(STORAGE_PREFIX + 'custom_' + idx) || ''; }
 function saveCustomLessonText(idx, txt) { localStorage.setItem(STORAGE_PREFIX + 'custom_' + idx, txt.trim()); }
 function resetCustomLessonText(idx) { localStorage.removeItem(STORAGE_PREFIX + 'custom_' + idx); }
@@ -292,7 +375,7 @@ function checkUrlSync() {
             if (Array.isArray(data.w)) saveFocusWords(data.l, data.w);
             if (Array.isArray(data.tw)) saveTodayFocusWords(data.l, data.tw);
             window.history.replaceState({}, document.title, window.location.origin + window.location.pathname);
-            alert(`🎉 同步成功！已导入 ${lessonData[data.l].title} 的重点泰语词。`);
+            alert(`🎉 Sync complete! Imported focus Thai words for ${lessonData[data.l].title}.`);
             renderLessonView(data.l);
             return true;
         }
@@ -303,6 +386,7 @@ function checkUrlSync() {
 // ================= Playback Control =================
 function stopPlayback() {
     playToken++;
+    stopActiveAudio();
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
     playbackState.isPlaying = false;
     playbackState.isEchoWaiting = false;
@@ -313,7 +397,7 @@ function stopPlayback() {
     const zhBtn = document.getElementById('btn-read-all-zh');
     if (zhBtn) zhBtn.classList.remove('active');
     const note = document.getElementById('audio-status-note');
-    if (note) note.textContent = '🇹🇭 泰语语音就绪 · 点击任意句子立即领读';
+    if (note) note.textContent = '🇹🇭 Ready · Tap any sentence to read aloud';
 }
 
 function clearHighlight() {
@@ -355,7 +439,7 @@ function playCurrentSentence() {
     if (playbackState.sentenceIndex >= playbackState.sentences.length) {
         stopPlayback();
         speakChinese('太棒啦！整篇泰语课文跟读完成！', 0.92);
-        alert('🎉 太棒啦！本课泰语课文领读跟读完成！');
+        alert('🎉 Great job! Lesson lead-reading finished!');
         return;
     }
 
@@ -366,7 +450,7 @@ function playCurrentSentence() {
     updateEchoBannerUI();
 
     const note = document.getElementById('audio-status-note');
-    if (note) note.textContent = `🇹🇭 正在领读第 ${idx + 1} / ${playbackState.sentences.length} 句`;
+    if (note) note.textContent = `🇹🇭 Reading sentence ${idx + 1} / ${playbackState.sentences.length}`;
 
     speakThai(sent.th, playbackState.speed, () => {
         if (!playbackState.isPlaying) return;
@@ -426,7 +510,7 @@ function startChineseStoryReading() {
     const toggleBtn = document.getElementById('btn-toggle-zh');
     if (toggleBtn) {
         toggleBtn.classList.add('active');
-        toggleBtn.innerHTML = '<span>🇨🇳 隐藏整篇译文</span>';
+        toggleBtn.innerHTML = '<span>🇨🇳 Hide ZH</span>';
     }
     document.querySelectorAll('.sentence-zh-inline').forEach(el => el.classList.remove('hidden'));
     document.querySelectorAll('.sent-trans-toggle').forEach(el => el.classList.add('open'));
@@ -439,7 +523,7 @@ function startChineseStoryReading() {
     let idx = 0;
 
     const note = document.getElementById('audio-status-note');
-    if (note) note.textContent = '🎧 正在朗读整篇中文意思';
+    if (note) note.textContent = '🎧 Reading Chinese story...';
 
     const nextZh = () => {
         if (myToken !== playToken) return;
@@ -448,7 +532,7 @@ function startChineseStoryReading() {
             clearHighlight();
             clearZhHighlight();
             if (zhBtn) zhBtn.classList.remove('active');
-            if (note) note.textContent = '🇹🇭 泰语语音就绪 · 点击任意句子立即领读';
+            if (note) note.textContent = '🇹🇭 Ready · Tap any sentence to read aloud';
             return;
         }
         const curIdx = idx++;
@@ -470,22 +554,22 @@ function startChineseStoryReading() {
 // ================= Home View: All 7 Chapters =================
 function renderLessonList() {
     const pillsHtml = lessonData.map((l, i) =>
-        `<button class="unit-nav-pill" onclick="renderLessonView(${i})">บทที่ ${l.chapter} · ${l.titleZh.split('·')[1]?.trim() || l.titleZh}</button>`
+        `<button class="unit-nav-pill" onclick="renderLessonView(${i})">Lesson ${l.chapter}</button>`
     ).join('');
 
     mainContent.innerHTML = `
         <div class="catalogue-top">
             <div>
-                <h2 class="catalogue-title">📚 วรรณคดีลำนำ ชั้นประถมศึกษาปีที่ ๔ (全册 7 课)</h2>
-                <div class="catalogue-sub">✨ 泰国教育部小学四年级文学课本 · 泰语逐句领读 + 中文母语伴听</div>
+                <h2 class="catalogue-title">📚 วรรณคดีลำนำ ป.4 (7 Lessons)</h2>
+                <div class="catalogue-sub">✨ Thai Grade 4 Literature · Tap-to-Read Thai + Chinese Audio Companion</div>
             </div>
             <div class="book-meta-badges">
                 <span class="meta-pill">ISBN 978-616-461-524-3</span>
-                <span class="meta-pill">7 บทเรียน · 56 คำศัพท์</span>
+                <span class="meta-pill">7 Lessons · 56 Words</span>
             </div>
         </div>
         <div class="unit-nav-bar">
-            <span class="unit-nav-label">📑 课文直达：</span>
+            <span class="unit-nav-label">📑 Quick Jump:</span>
             ${pillsHtml}
         </div>
         <div class="lesson-grid" id="lesson-grid"></div>
@@ -503,11 +587,11 @@ function renderLessonList() {
                     <div>
                         <div class="lesson-card-title-row">
                             <div class="lesson-title-th">${lesson.title}</div>
-                            <button type="button" class="card-title-speak-btn" title="朗读泰语标题">🔊</button>
+                            <button type="button" class="card-title-speak-btn" title="Read Thai title">🔊</button>
                         </div>
                         <div class="lesson-title-zh">${lesson.titleZh}</div>
                     </div>
-                    <span class="lesson-enter-tag">点读进入 ➜</span>
+                    <span class="lesson-enter-tag">Start ➜</span>
                 </div>
                 <div class="lesson-skill-row" style="margin:0.55rem 0;">
                     <span class="skill-pill">📖 ${lesson.genre}</span>
@@ -516,7 +600,7 @@ function renderLessonList() {
                 <div class="lesson-preview-snippet">${preview}</div>
             </div>
             <div>
-                <div style="font-size:0.78rem; color:var(--gray); margin-bottom:0.35rem; font-weight:700;">🔑 คำศัพท์น่ารู้ (${lesson.keywords.length})：</div>
+                <div style="font-size:0.78rem; color:var(--gray); margin-bottom:0.35rem; font-weight:700;">🔑 คำศัพท์น่ารู้ (${lesson.keywords.length}):</div>
                 <div class="preview-words">${kwChips}</div>
             </div>
         `;
@@ -546,9 +630,9 @@ function renderFocusWordsBank(idx) {
 
     if (all.length === 0) {
         container.innerHTML = `
-            <span style="font-size:0.86rem; color:#78909C;">暂无重点词，可手动输入泰语词或</span>
+            <span style="font-size:0.86rem; color:#78909C;">No focus words yet — type a Thai word or</span>
             <button id="btn-quick-import-kw" class="action-btn-small" style="padding:0.25rem 0.7rem; font-size:0.83rem; background:#FFF3E0; color:#C05621; border-color:#FBD38D; font-weight:700;">
-                ⚡ 一键导入本课 8 个核心词
+                ⚡ Import 8 Key Words
             </button>
         `;
         document.getElementById('btn-quick-import-kw').onclick = () => {
@@ -594,57 +678,65 @@ function renderLessonView(lessonIndex) {
     playbackState.sentences = flatSentences;
     playbackState.sentenceIndex = 0;
 
-    const prevBtn = lessonIndex > 0 ? `<button class="action-btn-small" id="btn-prev-unit">◀ 上一课</button>` : '';
-    const nextBtn = lessonIndex < lessonData.length - 1 ? `<button class="action-btn-small" id="btn-next-unit">下一课 ▶</button>` : '';
+    const prevBtn = lessonIndex > 0 ? `<button class="action-btn-small" id="btn-prev-unit">◀ Prev</button>` : '';
+    const nextBtn = lessonIndex < lessonData.length - 1 ? `<button class="action-btn-small" id="btn-next-unit">Next ▶</button>` : '';
 
     mainContent.innerHTML = `
         <div class="lesson-detail-header">
             <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
-                <button class="back-btn" id="back-list">⬅ 返回目录</button>
+                <button class="back-btn" id="back-list">⬅ Back</button>
                 ${prevBtn}
                 ${nextBtn}
             </div>
             <div class="header-extra-actions">
-                <button class="action-btn-small" id="btn-open-edit-text">✏️ 补充/校对原文</button>
-                <button class="action-btn" id="start-lesson-quiz" style="background:var(--secondary); color:#FFF; padding:0.48rem 1.05rem; font-size:0.92rem;">📝 本课测验</button>
+                <button class="action-btn-small" id="btn-open-edit-text">✏️ Edit Text</button>
+                <button class="action-btn" id="start-lesson-quiz" style="background:var(--secondary); color:#FFF; padding:0.48rem 1.05rem; font-size:0.92rem;">📝 Lesson Quiz</button>
             </div>
         </div>
 
         <!-- Lead-Reading Controls -->
         <div class="player-toolbar">
             <div class="player-controls-row">
-                <button class="control-btn control-btn-lead" id="btn-start-lead">🗣️ 开始领读 (跟读模式)</button>
-                <button class="control-btn control-btn-play" id="btn-start-continuous">▶️ 连贯朗读整篇</button>
-                <button class="control-btn control-btn-stop" id="btn-stop-reading">⏹️ 停止</button>
-                <button class="control-btn control-btn-pause" id="btn-replay-sentence">🔁 重读此句</button>
+                <button class="control-btn control-btn-lead" id="btn-start-lead">🗣️ Lead Read (Echo)</button>
+                <button class="control-btn control-btn-play" id="btn-start-continuous">▶️ Read All</button>
+                <button class="control-btn control-btn-stop" id="btn-stop-reading">⏹️ Stop</button>
+                <button class="control-btn control-btn-pause" id="btn-replay-sentence">🔁 Replay</button>
                 <button class="control-btn control-btn-zh ${showAllChinese ? 'active' : ''}" id="btn-toggle-zh">
-                    <span>🇨🇳 ${showAllChinese ? '隐藏整篇译文' : '显示整篇译文'}</span>
+                    <span>🇨🇳 ${showAllChinese ? 'Hide ZH' : 'Show ZH'}</span>
                 </button>
-                <button class="control-btn control-btn-zh-read" id="btn-read-all-zh" title="用中文把整篇故事读给孩子听">
-                    <span>🎧 听整篇中文</span>
+                <button class="control-btn control-btn-zh-read" id="btn-read-all-zh" title="Listen to the full Chinese story">
+                    <span>🎧 Listen All ZH</span>
                 </button>
             </div>
 
             <div class="player-settings-row">
                 <div class="setting-item">
-                    <span>跟读停顿：</span>
+                    <span>Pause:</span>
                     <select class="setting-select" id="select-pause-mode">
-                        <option value="manual" ${playbackState.pauseMode === 'manual' ? 'selected' : ''}>🔘 等待孩子点下一句 (推荐)</option>
-                        <option value="auto-3" ${playbackState.pauseMode === 'auto-3' ? 'selected' : ''}>⏱️ 自动停顿 3 秒</option>
-                        <option value="auto-5" ${playbackState.pauseMode === 'auto-5' ? 'selected' : ''}>⏱️ 自动停顿 5 秒</option>
-                        <option value="auto-8" ${playbackState.pauseMode === 'auto-8' ? 'selected' : ''}>⏱️ 自动停顿 8 秒</option>
+                        <option value="manual" ${playbackState.pauseMode === 'manual' ? 'selected' : ''}>🔘 Wait for Tap (Recommended)</option>
+                        <option value="auto-3" ${playbackState.pauseMode === 'auto-3' ? 'selected' : ''}>⏱️ Auto 3s</option>
+                        <option value="auto-5" ${playbackState.pauseMode === 'auto-5' ? 'selected' : ''}>⏱️ Auto 5s</option>
+                        <option value="auto-8" ${playbackState.pauseMode === 'auto-8' ? 'selected' : ''}>⏱️ Auto 8s</option>
                     </select>
                 </div>
                 <div class="setting-item">
-                    <span>泰语语速：</span>
+                    <span>Speed:</span>
                     <select class="setting-select" id="select-speed">
-                        <option value="0.7" ${playbackState.speed === 0.7 ? 'selected' : ''}>🐢 慢速 0.7x (跟读推荐)</option>
-                        <option value="0.8" ${playbackState.speed === 0.8 ? 'selected' : ''}>标准 0.8x</option>
-                        <option value="1.0" ${playbackState.speed === 1.0 ? 'selected' : ''}>原速 1.0x</option>
+                        <option value="0.7" ${playbackState.speed === 0.7 ? 'selected' : ''}>🐢 Slow 0.7x</option>
+                        <option value="0.8" ${playbackState.speed === 0.8 ? 'selected' : ''}>Normal 0.8x</option>
+                        <option value="1.0" ${playbackState.speed === 1.0 ? 'selected' : ''}>Fast 1.0x</option>
+                    </select>
+                </div>
+                <div class="setting-item">
+                    <span>Voice:</span>
+                    <select class="setting-select" id="select-tts-engine">
+                        <option value="auto" ${ttsEngine === 'auto' ? 'selected' : ''}>Auto (Device / Cloud)</option>
+                        <option value="cloud" ${ttsEngine === 'cloud' ? 'selected' : ''}>🌐 Cloud Thai (Tablet Fix)</option>
+                        <option value="local" ${ttsEngine === 'local' ? 'selected' : ''}>📱 Device Voice Only</option>
                     </select>
                 </div>
                 <span class="audio-status-note" id="audio-status-note">
-                    ${isCustom ? '✏️ 当前为自定义泰语文本' : '🇹🇭 泰语语音就绪 · 点击任意句子立即领读'}
+                    ${isCustom ? '✏️ Custom Thai text active' : '🇹🇭 Ready · Tap any sentence to read aloud'}
                 </span>
             </div>
         </div>
@@ -654,29 +746,29 @@ function renderLessonView(lessonIndex) {
             <div class="echo-info">
                 <span class="echo-icon">🎙️</span>
                 <div>
-                    <div class="echo-title">轮到小朋友跟读泰语啦！</div>
-                    <div class="echo-subtitle">不懂意思可以点「🔊 听这句中文」，读完点绿色按钮继续（或按空格键）</div>
+                    <div class="echo-title">Your turn to repeat in Thai!</div>
+                    <div class="echo-subtitle">Tap "🔊 Hear ZH" for meaning, or green button / Space for next</div>
                 </div>
             </div>
             <div class="echo-actions">
-                <button class="btn-echo-zh" id="btn-banner-zh">🔊 听这句中文</button>
-                <button class="btn-echo-replay" id="btn-banner-replay">🔁 没听清，重听一遍</button>
-                <button class="btn-echo-next" id="btn-banner-next">我读完啦，下一句 ➡</button>
+                <button class="btn-echo-zh" id="btn-banner-zh">🔊 Hear ZH</button>
+                <button class="btn-echo-replay" id="btn-banner-replay">🔁 Replay</button>
+                <button class="btn-echo-next" id="btn-banner-next">Done, Next ➡</button>
             </div>
         </div>
 
         <!-- Cloze & Sync Bar -->
         <div class="focus-control-bar">
             <div class="focus-control-group">
-                <span style="font-size:0.86rem; font-weight:700; color:#37474F;">自测模式：</span>
+                <span style="font-size:0.86rem; font-weight:700; color:#37474F;">Practice Mode:</span>
                 <div class="cloze-switcher" id="main-cloze-switcher">
-                    <button class="cloze-btn ${currentClozeMode === 'normal' ? 'active' : ''}" data-mode="normal">📖 完整课文</button>
-                    <button class="cloze-btn ${currentClozeMode === 'hide-focus' ? 'active' : ''}" data-mode="hide-focus">🙈 隐生词填空</button>
+                    <button class="cloze-btn ${currentClozeMode === 'normal' ? 'active' : ''}" data-mode="normal">📖 Full Text</button>
+                    <button class="cloze-btn ${currentClozeMode === 'hide-focus' ? 'active' : ''}" data-mode="hide-focus">🙈 Fill-in-Blanks</button>
                 </div>
             </div>
             <div class="focus-control-group">
                 <button class="action-btn-small" id="btn-open-sync" style="background:#FFF3E0; color:#C05621; border-color:#FBD38D; font-weight:700;">
-                    📲 同步给孩子
+                    📲 Sync to Tablet
                 </button>
             </div>
         </div>
@@ -685,20 +777,20 @@ function renderLessonView(lessonIndex) {
         <div class="focus-words-bank-card">
             <div class="focus-words-header">
                 <div class="focus-words-title">
-                    <span>⭐ 本课重点泰语词</span>
-                    <span class="focus-words-stats-pill">⭐ 今日 <b id="today-words-count">0</b> | 📜 往日 <b id="prev-words-count">0</b></span>
+                    <span>⭐ Focus Thai Words</span>
+                    <span class="focus-words-stats-pill">⭐ Today <b id="today-words-count">0</b> | 📜 Saved <b id="prev-words-count">0</b></span>
                 </div>
                 <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
                     <div class="color-picker-group">
-                        <span style="font-size:0.78rem; color:var(--gray); font-weight:700;">荧光色：</span>
+                        <span style="font-size:0.78rem; color:var(--gray); font-weight:700;">Color:</span>
                         <button class="color-dot-btn color-dot-yellow ${getHighlightColor() === 'yellow' ? 'active' : ''}" data-color="yellow"></button>
                         <button class="color-dot-btn color-dot-pink ${getHighlightColor() === 'pink' ? 'active' : ''}" data-color="pink"></button>
                         <button class="color-dot-btn color-dot-green ${getHighlightColor() === 'green' ? 'active' : ''}" data-color="green"></button>
                         <button class="color-dot-btn color-dot-blue ${getHighlightColor() === 'blue' ? 'active' : ''}" data-color="blue"></button>
                     </div>
                     <div class="focus-add-inline">
-                        <input type="text" id="input-add-focus-word" class="focus-add-input" placeholder="输入泰语词" maxlength="30">
-                        <button id="btn-add-focus-input" class="btn-add-focus-word">➕添加</button>
+                        <input type="text" id="input-add-focus-word" class="focus-add-input" placeholder="Add Thai word" maxlength="30">
+                        <button id="btn-add-focus-input" class="btn-add-focus-word">➕ Add</button>
                     </div>
                 </div>
             </div>
@@ -709,12 +801,12 @@ function renderLessonView(lessonIndex) {
         <div class="article-container">
             <div class="article-title-block">
                 <div class="article-title-row">
-                    <h2 id="article-title-th" class="article-title-clickable" title="点击朗读泰语标题">${lesson.title}</h2>
-                    <button type="button" class="btn-title-speak-th" id="btn-speak-title-th" title="朗读泰语标题">🔊 读标题</button>
+                    <h2 id="article-title-th" class="article-title-clickable" title="Tap to read Thai title">${lesson.title}</h2>
+                    <button type="button" class="btn-title-speak-th" id="btn-speak-title-th" title="Read Thai title">🔊 Read Title</button>
                 </div>
                 <div class="article-title-zh-row">
                     <span class="article-title-zh">${lesson.titleZh}</span>
-                    <button type="button" class="btn-title-speak-zh" id="btn-speak-title-zh" title="朗读中文标题">🔊 听中文</button>
+                    <button type="button" class="btn-title-speak-zh" id="btn-speak-title-zh" title="Listen to Chinese title">🔊 Hear ZH</button>
                 </div>
                 <div class="article-meta-line">
                     <span class="skill-pill">📖 ${lesson.genre}</span>
@@ -727,8 +819,8 @@ function renderLessonView(lessonIndex) {
         <!-- Official Key Words Cards -->
         <div class="lesson-words-section">
             <div class="section-header-title">
-                <span>🔑 คำศัพท์น่ารู้ 本课核心词汇（点击听泰语读音 + 中文意思）</span>
-                <span style="font-size:0.9rem; color:var(--gray);">共 ${lesson.keywords.length} 个词</span>
+                <span>🔑 คำศัพท์น่ารู้ Key Words (tap for Thai &amp; Chinese audio)</span>
+                <span style="font-size:0.9rem; color:var(--gray);">${lesson.keywords.length} words</span>
             </div>
             <div class="kw-grid" id="kw-grid"></div>
         </div>
@@ -786,11 +878,11 @@ function renderLessonView(lessonIndex) {
         stopPlayback();
         const myToken = playToken;
         const note = document.getElementById('audio-status-note');
-        if (note) note.textContent = isChinese ? '🇨🇳 正在朗读中文标题' : '🇹🇭 正在朗读标题';
+        if (note) note.textContent = isChinese ? '🇨🇳 Reading Chinese title' : '🇹🇭 Reading title';
         const onDone = () => {
             if (myToken !== playToken) return;
             const n = document.getElementById('audio-status-note');
-            if (n) n.textContent = isCustom ? '✏️ 当前为自定义泰语文本' : '🇹🇭 泰语语音就绪 · 点击任意句子立即领读';
+            if (n) n.textContent = isCustom ? '✏️ Custom Thai text active' : '🇹🇭 Ready · Tap any sentence to read aloud';
         };
         if (isChinese) speakChinese(lesson.titleZh, 0.9, onDone, myToken);
         else speakThai(lesson.title, playbackState.speed, onDone, myToken);
@@ -803,13 +895,17 @@ function renderLessonView(lessonIndex) {
         showAllChinese = !showAllChinese;
         const btn = document.getElementById('btn-toggle-zh');
         btn.classList.toggle('active', showAllChinese);
-        btn.innerHTML = `<span>🇨🇳 ${showAllChinese ? '隐藏整篇译文' : '显示整篇译文'}</span>`;
+        btn.innerHTML = `<span>🇨🇳 ${showAllChinese ? 'Hide ZH' : 'Show ZH'}</span>`;
         document.querySelectorAll('.sentence-zh-inline').forEach(el => el.classList.toggle('hidden', !showAllChinese));
         document.querySelectorAll('.sent-trans-toggle').forEach(el => el.classList.toggle('open', showAllChinese));
     };
 
     document.getElementById('select-pause-mode').onchange = (e) => { playbackState.pauseMode = e.target.value; };
     document.getElementById('select-speed').onchange = (e) => { playbackState.speed = parseFloat(e.target.value); };
+    document.getElementById('select-tts-engine').onchange = (e) => {
+        ttsEngine = e.target.value;
+        localStorage.setItem(STORAGE_PREFIX + 'tts_engine', ttsEngine);
+    };
 
     document.querySelectorAll('#main-cloze-switcher .cloze-btn').forEach(btn => {
         btn.onclick = () => { currentClozeMode = btn.dataset.mode; renderLessonView(lessonIndex); };
@@ -847,7 +943,7 @@ function formatThaiSentenceHtml(text, opts) {
     return parts.map(part => {
         if (!part) return '';
         if (clozeMode === 'hide-focus' && clozeTargets.includes(part)) {
-            return `<span class="masked-word-box" data-word="${escapeHtml(part)}" title="点击选词填空">[ ? ]</span>`;
+            return `<span class="masked-word-box" data-word="${escapeHtml(part)}" title="Tap to fill blank">[ ? ]</span>`;
         }
         if (allTargets.includes(part)) {
             const cls = ['th-kw-span'];
@@ -882,11 +978,11 @@ function renderArticleBody(container, paragraphs, opts = {}) {
             sentDiv.dataset.sentenceIndex = idx;
 
             const zhToggleHtml = sentObj.zh
-                ? `<span class="sent-trans-toggle ${showAllChinese ? 'open' : ''}" data-idx="${idx}" title="显示/隐藏中文翻译">译</span>`
+                ? `<span class="sent-trans-toggle ${showAllChinese ? 'open' : ''}" data-idx="${idx}" title="Show/hide Chinese translation">ZH</span>`
                 : '';
 
             sentDiv.innerHTML =
-                `<span class="sentence-play-tag" title="点击从此句开始领读泰语">▶</span>` +
+                `<span class="sentence-play-tag" title="Tap to start reading Thai from here">▶</span>` +
                 formatThaiSentenceHtml(sentObj.th, opts) +
                 zhToggleHtml;
 
@@ -895,9 +991,9 @@ function renderArticleBody(container, paragraphs, opts = {}) {
                 zhBlock = document.createElement('div');
                 zhBlock.className = `sentence-zh-inline ${showAllChinese ? '' : 'hidden'}`;
                 zhBlock.dataset.zhIndex = idx;
-                zhBlock.title = '点击朗读这句中文意思';
+                zhBlock.title = 'Tap to listen to Chinese meaning';
                 zhBlock.innerHTML = `
-                    <button type="button" class="btn-speak-zh-inline" title="听这句中文意思">🔊 听中文</button>
+                    <button type="button" class="btn-speak-zh-inline" title="Listen to Chinese meaning">🔊 Hear ZH</button>
                     <span class="sentence-zh-text">${escapeHtml(sentObj.zh)}</span>
                 `;
                 zhBlock.onclick = (e) => {
@@ -975,7 +1071,7 @@ function openWordModal(word, lessonIndex = currentLessonIndex) {
 
     const btnFocus = document.getElementById('btn-word-focus');
     const refreshBtn = () => {
-        btnFocus.textContent = getTodayFocusWords(lessonIndex).includes(kw.word) ? '✅ 已在今日重点' : '⭐ 加入今日重点';
+        btnFocus.textContent = getTodayFocusWords(lessonIndex).includes(kw.word) ? '✅ In Today\'s Focus' : '⭐ Add to Today\'s Focus';
     };
     refreshBtn();
     btnFocus.onclick = () => {
@@ -992,7 +1088,7 @@ closeWordModalBtn.onclick = () => wordModal.classList.add('hidden');
 closeEditModalBtn.onclick = () => editTextModal.classList.add('hidden');
 btnCancelEdit.onclick = () => editTextModal.classList.add('hidden');
 btnResetText.onclick = () => {
-    if (confirm('确定恢复本课默认泰语课文与中文翻译吗？')) {
+    if (confirm('Reset this lesson to the default Thai text and Chinese translation?')) {
         resetCustomLessonText(currentEditingLessonIndex);
         editTextModal.classList.add('hidden');
         renderLessonView(currentEditingLessonIndex);
@@ -1011,7 +1107,7 @@ btnSaveText.onclick = () => {
 function openClozeQuizModal(targetWord, lessonIndex, onRevealed) {
     clozeQuizModal.classList.remove('hidden');
     const allKw = lessonData.flatMap(u => u.keywords);
-    const info = allKw.find(k => k.word === targetWord) || { word: targetWord, zh: '请选择正确的泰语词' };
+    const info = allKw.find(k => k.word === targetWord) || { word: targetWord, zh: 'Choose the matching Thai word' };
     clozeQuizHint.textContent = info.zh;
     btnClozeListen.onclick = () => speakThai(targetWord, 0.8);
     speakThai(targetWord, 0.8);
@@ -1057,7 +1153,7 @@ function openSyncModal(idx) {
     syncModal.classList.remove('hidden');
     const words = getFocusWords(idx);
     const today = getTodayFocusWords(idx);
-    syncSummaryBadge.textContent = `${lessonData[idx].title} · ⭐今日 ${today.length} 词`;
+    syncSummaryBadge.textContent = `${lessonData[idx].title} · ⭐ Today ${today.length} words`;
     const baseUrl = window.location.origin === 'null' ? window.location.href.split('?')[0] : (window.location.origin + window.location.pathname);
     const syncUrl = `${baseUrl}?sync=${encodeSyncData({ t: 'th4', l: idx, w: words, tw: today })}`;
 
@@ -1068,7 +1164,7 @@ function openSyncModal(idx) {
         } catch (e) {}
     }
     btnCopySyncLink.onclick = () => {
-        if (navigator.clipboard) navigator.clipboard.writeText(syncUrl).then(() => { btnCopySyncLink.textContent = '✅ 已复制！'; setTimeout(() => btnCopySyncLink.textContent = '📋 复制同步链接', 1500); });
+        if (navigator.clipboard) navigator.clipboard.writeText(syncUrl).then(() => { btnCopySyncLink.textContent = '✅ Copied!'; setTimeout(() => btnCopySyncLink.textContent = '📋 Copy Sync Link', 1500); });
     };
 }
 closeSyncModalBtn.onclick = () => syncModal.classList.add('hidden');
@@ -1085,33 +1181,33 @@ window.addEventListener('click', (e) => {
 function renderCustomPracticeView() {
     mainContent.innerHTML = `
         <div class="custom-practice-container">
-            <h2 style="font-family:'ZCOOL KuaiLe', sans-serif; color:var(--primary); font-size:1.55rem; margin-bottom:0.45rem;">✍️ 随练与泰语自由朗读</h2>
+            <h2 style="font-family:'ZCOOL KuaiLe', sans-serif; color:var(--primary); font-size:1.55rem; margin-bottom:0.45rem;">✍️ Free Practice &amp; Thai Read-Aloud</h2>
             <p style="color:var(--gray); font-size:0.94rem; margin-bottom:1.1rem;">
-                粘贴课本或作业里的任意泰语句子（每行一句），即可立刻生成点句领读与跟读停顿模式！
+                Paste any Thai sentences from homework or textbooks (one per line) to enable tap-to-read and echo mode immediately.
             </p>
-            <textarea id="custom-text-input" class="custom-textarea" placeholder="วางข้อความภาษาไทยที่นี่ (บรรทัดละ 1 ประโยค)..."></textarea>
+            <textarea id="custom-text-input" class="custom-textarea" placeholder="Paste Thai text here (one sentence per line)..."></textarea>
             <div class="custom-actions-row">
-                <button class="control-btn control-btn-lead" id="btn-analyze-custom">🚀 生成点读课文</button>
-                <button class="action-btn-small" id="btn-clear-custom">🧹 清空</button>
+                <button class="control-btn control-btn-lead" id="btn-analyze-custom">🚀 Generate Tap-to-Read</button>
+                <button class="action-btn-small" id="btn-clear-custom">🧹 Clear</button>
             </div>
             <div class="quick-sample-tags">
-                <span>快捷示例：</span>
-                <span class="sample-tag" data-val="สุดสาครออกผจญภัยเพื่อตามหาพระบิดา\nม้านิลมังกรเป็นพาหนะคู่ใจของสุดสาคร">สุดสาคร 选句</span>
-                <span class="sample-tag" data-val="เมืองสุโขทัยนี้ดี ในน้ำมีปลา ในนามีข้าว\nพ่อขุนรามคำแหงทรงประดิษฐ์อักษรไทย">สุโขทัย 选句</span>
+                <span>Quick Samples:</span>
+                <span class="sample-tag" data-val="สุดสาครออกผจญภัยเพื่อตามหาพระบิดา\nม้านิลมังกรเป็นพาหนะคู่ใจของสุดสาคร">สุดสาคร Sample</span>
+                <span class="sample-tag" data-val="เมืองสุโขทัยนี้ดี ในน้ำมีปลา ในนามีข้าว\nพ่อขุนรามคำแหงทรงประดิษฐ์อักษรไทย">สุโขทัย Sample</span>
             </div>
             <div id="custom-result-area" style="display:none; margin-top:1.6rem;">
                 <div class="player-toolbar">
                     <div class="player-controls-row">
-                        <button class="control-btn control-btn-lead" id="custom-btn-lead">🗣️ 开始领读 (跟读模式)</button>
-                        <button class="control-btn control-btn-play" id="custom-btn-play">▶️ 连贯朗读</button>
-                        <button class="control-btn control-btn-stop" id="custom-btn-stop">⏹️ 停止</button>
+                        <button class="control-btn control-btn-lead" id="custom-btn-lead">🗣️ Lead Read (Echo)</button>
+                        <button class="control-btn control-btn-play" id="custom-btn-play">▶️ Read All</button>
+                        <button class="control-btn control-btn-stop" id="custom-btn-stop">⏹️ Stop</button>
                     </div>
                 </div>
                 <div class="echo-banner" id="echo-banner" style="display:none;">
-                    <div class="echo-info"><span class="echo-icon">🎙️</span><div><div class="echo-title">轮到小朋友跟读泰语啦！</div><div class="echo-subtitle">读完点绿色按钮继续</div></div></div>
+                    <div class="echo-info"><span class="echo-icon">🎙️</span><div><div class="echo-title">Your turn to repeat in Thai!</div><div class="echo-subtitle">Tap the green button when done</div></div></div>
                     <div class="echo-actions">
-                        <button class="btn-echo-replay" id="btn-banner-replay">🔁 重听</button>
-                        <button class="btn-echo-next" id="btn-banner-next">我读完啦，下一句 ➡</button>
+                        <button class="btn-echo-replay" id="btn-banner-replay">🔁 Replay</button>
+                        <button class="btn-echo-next" id="btn-banner-next">Done, Next ➡</button>
                     </div>
                 </div>
                 <div class="article-container"><div class="article-th-body" id="custom-article-body"></div></div>
@@ -1160,27 +1256,27 @@ function startQuiz(scopeKeywords = null, returnLessonIndex = null) {
         attempts++;
     }
     const options = [target, ...distractors].sort(() => Math.random() - 0.5);
-    const scopeLabel = returnLessonIndex !== null ? lessonData[returnLessonIndex].title : '全册 56 个核心泰语词';
+    const scopeLabel = returnLessonIndex !== null ? lessonData[returnLessonIndex].title : 'All 56 Core Thai Words';
 
     mainContent.innerHTML = `
         <div class="quiz-container">
             <div class="quiz-top-bar">
-                <button class="back-btn" id="exit-quiz">⬅ ${returnLessonIndex !== null ? '返回本课' : '返回目录'}</button>
+                <button class="back-btn" id="exit-quiz">⬅ ${returnLessonIndex !== null ? 'Back to Lesson' : 'Back to List'}</button>
                 <div class="cloze-switcher">
-                    <button class="cloze-btn ${quizMode === 'listen' ? 'active' : ''}" id="qmode-listen">🎧 听音选词</button>
-                    <button class="cloze-btn ${quizMode === 'meaning' ? 'active' : ''}" id="qmode-meaning">🔤 看词选义</button>
+                    <button class="cloze-btn ${quizMode === 'listen' ? 'active' : ''}" id="qmode-listen">🎧 Listen &amp; Pick</button>
+                    <button class="cloze-btn ${quizMode === 'meaning' ? 'active' : ''}" id="qmode-meaning">🔤 Word Meaning</button>
                 </div>
-                <span class="quiz-streak-pill">🔥 连对 ${quizStreak} 题</span>
+                <span class="quiz-streak-pill">🔥 Streak ${quizStreak}</span>
             </div>
-            <div style="font-size:0.88rem; color:var(--gray); font-weight:600;">测验范围：${scopeLabel}</div>
+            <div style="font-size:0.88rem; color:var(--gray); font-weight:600;">Scope: ${scopeLabel}</div>
             <div class="quiz-question-box">
                 ${quizMode === 'listen' ? `
-                    <button class="quiz-listen-btn" id="btn-quiz-play">🔊 点击听泰语发音</button>
-                    <div class="quiz-question-sub">听一听，选出对应的泰语词和中文意思！</div>
+                    <button class="quiz-listen-btn" id="btn-quiz-play">🔊 Tap to Hear Thai</button>
+                    <div class="quiz-question-sub">Listen and choose the matching Thai word &amp; meaning!</div>
                 ` : `
                     <div class="quiz-question-word">${target.word}</div>
                     <div class="quiz-question-sub">คำอ่าน: ${target.reading}</div>
-                    <button class="action-btn-small" id="btn-quiz-play" style="margin-top:0.6rem;">🔊 听泰语发音</button>
+                    <button class="action-btn-small" id="btn-quiz-play" style="margin-top:0.6rem;">🔊 Hear Thai</button>
                 `}
             </div>
             <div class="quiz-options">
@@ -1193,7 +1289,7 @@ function startQuiz(scopeKeywords = null, returnLessonIndex = null) {
                 `).join('')}
             </div>
             <div id="quiz-feedback"></div>
-            <button class="btn-next" id="btn-next" style="display:none;">下一题 ➡</button>
+            <button class="btn-next" id="btn-next" style="display:none;">Next ➡</button>
         </div>
     `;
 
@@ -1216,14 +1312,14 @@ function startQuiz(scopeKeywords = null, returnLessonIndex = null) {
             if (btn.dataset.word === target.word) {
                 btn.classList.add('correct');
                 quizStreak++;
-                feedback.textContent = `🎉 答对啦！${target.word}（${target.zh}）`;
+                feedback.textContent = `🎉 Correct! ${target.word} (${target.zh})`;
                 feedback.style.color = '#38A169';
                 speakChinese('答对啦，真棒！', 0.92);
             } else {
                 btn.classList.add('wrong');
                 quizStreak = 0;
                 optBtns.forEach(b => { if (b.dataset.word === target.word) b.classList.add('correct'); });
-                feedback.textContent = `💡 正确答案是：${target.word}（${target.zh}）`;
+                feedback.textContent = `💡 Correct answer: ${target.word} (${target.zh})`;
                 feedback.style.color = '#E53E3E';
                 speakThai(target.word, 0.8);
             }
