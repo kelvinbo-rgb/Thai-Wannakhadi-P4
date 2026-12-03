@@ -1,0 +1,18 @@
+{
+  "name": "วรรณคดีลำนำ ป.4 — 泰语课文领读小助手",
+  "short_name": "泰语 ป.4",
+  "description": "泰国教育部小学四年级语文《วรรณคดีลำนำ ป.4》泰语逐句领读、跟读停顿与中文释义朗读小助手",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#FFF8F0",
+  "theme_color": "#C05621",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
