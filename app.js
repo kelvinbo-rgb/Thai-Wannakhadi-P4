@@ -46,6 +46,53 @@ let playToken = 0;
 let activeAudio = null;
 let ttsEngine = localStorage.getItem(STORAGE_PREFIX + 'tts_engine') || 'auto'; // 'auto' | 'cloud' | 'local'
 const liveZhCache = {};
+const COMMON_THAI_GLOSSARY = {
+    'สุดสาคร': '素萨空',
+    'พระอภัยมณี': '帕阿派玛尼',
+    'นางเงือก': '美人鱼',
+    'พระฤๅษี': '隐士',
+    'เกาะแก้วพิสดาร': '奇异水晶岛',
+    'ม้านิลมังกร': '黑龙马',
+    'ไม้เท้า': '魔杖',
+    'ชีเปลือย': '裸体苦行僧',
+    'น้ำผึ้ง': '蜂蜜',
+    'สุโขทัย': '素可泰',
+    'พระร่วง': '帕銮王',
+    'ลำเจียก': '兰嘉',
+    'ดวงจันทร์': '月亮',
+    'พัทลุง': '博他仑',
+    'ห้องสมุด': '图书馆',
+    'เป็น': '是',
+    'ของ': '的',
+    'กับ': '和；与',
+    'เกิด': '出生',
+    'และ': '和；以及',
+    'เติบโต': '成长',
+    'บน': '在……上',
+    'ผู้': '人；者',
+    'เลี้ยงดู': '抚养',
+    'สั่งสอน': '教导',
+    'วิชา': '知识；法术',
+    'ความรู้': '知识',
+    'ให้': '给；让',
+    'ตั้งแต่': '自从',
+    'ยัง': '还；仍然',
+    'เล็ก': '小',
+    'เมื่อ': '当……时候',
+    'อายุ': '年龄',
+    'ได้': '得到；能够',
+    'สาม': '三',
+    'ขวบ': '岁',
+    'ก็': '就',
+    'มี': '有',
+    'กำลัง': '力量',
+    'แข็งแรง': '强壮',
+    'สามารถ': '能够',
+    'จับ': '抓住',
+    'มา': '来',
+    'พาหนะ': '坐骑；交通工具',
+    'คู่ใจ': '贴心的；心爱的'
+};
 let quizStreak = 0;
 let quizMode = 'listen'; // 'listen' | 'meaning'
 
@@ -1085,11 +1132,34 @@ function renderArticleBody(container, paragraphs, opts = {}) {
 }
 
 // ================= Word Modal =================
+async function lookupThaiToChinese(word) {
+    try {
+        const res = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=th&tl=zh-CN&dt=t&dt=bd&q=${encodeURIComponent(word)}`);
+        const data = await res.json();
+        const tText = Array.isArray(data?.[0]) ? data[0].map(p => p?.[0] || '').join('').trim() : '';
+        if (tText && tText !== word) return tText;
+        if (Array.isArray(data?.[1])) {
+            const dictTerms = data[1].flatMap(grp => Array.isArray(grp?.[1]) ? grp[1] : []).filter(Boolean).slice(0, 3);
+            if (dictTerms.length > 0) return dictTerms.join('；');
+        }
+    } catch (e) {}
+
+    try {
+        const mmRes = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(word)}&langpair=th|zh-CN`);
+        const mmData = await mmRes.json();
+        const mmText = (mmData?.responseData?.translatedText || '').trim();
+        if (mmText && mmText !== word && !/NO QUERY SPECIFIED|INVALID/i.test(mmText)) return mmText;
+    } catch (e) {}
+
+    return '';
+}
+
 function openWordModal(word, lessonIndex = currentLessonIndex) {
     const lesson = lessonData[lessonIndex];
     const foundKw = (lesson?.keywords || []).find(k => k.word === word)
         || lessonData.flatMap(u => u.keywords).find(k => k.word === word);
-    const kw = foundKw || { word, reading: word, zh: liveZhCache[word] || 'Loading Chinese meaning...', thDef: '', example: '' };
+    const glossaryZh = COMMON_THAI_GLOSSARY[word];
+    const kw = foundKw || { word, reading: word, zh: glossaryZh || liveZhCache[word] || 'Loading Chinese meaning...', thDef: '', example: '' };
 
     wordModal.dataset.word = word;
     wordModal.classList.remove('hidden');
@@ -1122,22 +1192,14 @@ function openWordModal(word, lessonIndex = currentLessonIndex) {
     document.getElementById('btn-word-zh-audio').onclick = (e) => { e.stopPropagation(); speakZh(); };
     document.getElementById('modal-word-meaning-box').onclick = speakZh;
 
-    if (!foundKw && !liveZhCache[word]) {
-        fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=th&tl=zh-CN&dt=t&q=${encodeURIComponent(word)}`)
-            .then(r => r.json())
-            .then(data => {
-                const translated = Array.isArray(data?.[0]) ? data[0].map(p => p?.[0] || '').join('').trim() : '';
-                const finalZh = translated || 'Thai word (tap 🔊 to hear)';
-                if (translated) liveZhCache[word] = finalZh;
-                if (wordModal.dataset.word === word && !wordModal.classList.contains('hidden')) {
-                    modalZhEl.textContent = finalZh;
-                }
-            })
-            .catch(() => {
-                if (wordModal.dataset.word === word && !wordModal.classList.contains('hidden')) {
-                    modalZhEl.textContent = 'Thai word (tap 🔊 to hear)';
-                }
-            });
+    if (!foundKw && !glossaryZh && !liveZhCache[word]) {
+        lookupThaiToChinese(word).then(translated => {
+            const finalZh = translated || 'Thai word (tap 🔊 to hear)';
+            if (translated) liveZhCache[word] = finalZh;
+            if (wordModal.dataset.word === word && !wordModal.classList.contains('hidden')) {
+                modalZhEl.textContent = finalZh;
+            }
+        });
     }
 
     const btnFocus = document.getElementById('btn-word-focus');
